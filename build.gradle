@@ -105,10 +105,10 @@ if (!ignoreGit) {
 }
 
 // RE specific version name and code
-def ourGmsVersionCode = 255070319
-def ourGmsVersionName = "7.4.0"
-def ourVendingVersionCode = 80000000 + vendingVersionCode * 100
-def ourVendingVersionName = "0.3.10.${vendingVersionCode}"
+def ourGmsVersionCode = 255070343
+def ourGmsVersionName = "7.6.2"
+def ourVendingVersionCode = ourGmsVersionCode
+def ourVendingVersionName = ourGmsVersionName
 
 logger.lifecycle('Starting build for GMS version {} ({})...', ourGmsVersionName, ourGmsVersionCode)
 

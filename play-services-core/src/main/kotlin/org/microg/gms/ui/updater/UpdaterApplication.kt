@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2026 Morphe.
+ * https://github.com/MorpheApp/MicroG-RE/pull/241
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,19 +18,27 @@
 package org.microg.gms.ui.updater
 
 import android.app.Application
+import android.content.Context
 import android.os.Build
 import com.google.android.material.color.DynamicColors
+import org.microg.gms.crashlog.CrashLogWriter
+import org.microg.gms.ui.PureBlack
 
 /**
  * Applies the wallpaper colour scheme on Android 12+, and schedules the daily background
  * update check on app start so the alarm exists even if the user never opens the settings
  * screen or reboots.
  *
- * [UpdateCheckScheduler.schedule] is idempotent: it registers the same PendingIntent, so
- * re-calling it (from any process or any later launch) refreshes the existing alarm
- * instead of stacking duplicates.
+ * [UpdateCheckScheduler.schedule] is idempotent: calling it again (from any process or any
+ * later launch) leaves the existing alarm and its due time alone.
  */
 class UpdaterApplication : Application() {
+
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        // Earliest point in every process, before content providers and onCreate run.
+        CrashLogWriter.install(this)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -38,6 +47,8 @@ class UpdaterApplication : Application() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             DynamicColors.applyToActivitiesIfAvailable(this)
         }
+        // After DynamicColors, so pure black lands on top of the wallpaper colors.
+        PureBlack.register(this)
         UpdateCheckScheduler.schedule(this)
         AppUpdater.persistDevChannelIfNeeded(this)
     }
