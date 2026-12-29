@@ -1,0 +1,163 @@
+name: "Release MatePad T10s APKs"
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag (defaults to v<ourGmsVersionName> from build.gradle)"
+        type: string
+        default: ""
+
+concurrency:
+  group: release-matepad-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: "Build and Publish MatePad T10s Release"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: "Checkout sources"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: "Setup Java"
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: "Setup Gradle"
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: "Build Huawei release APKs (arm64-v8a, R8)"
+        env:
+          GRADLE_MICROG_VERSION_WITHOUT_GIT: "1"
+        run: |
+          ./gradlew --no-daemon \
+            :play-services-core:assembleHuaweiRelease -Pabi=arm64-v8a \
+            :vending-app:assembleHuaweiRelease \
+            -x :play-services-core:lintVitalHuaweiRelease \
+            -x :play-services-core:lintVitalAnalyzeHuaweiRelease \
+            -x :play-services-core:lintVitalReportHuaweiRelease \
+            -x :vending-app:lintVitalHuaweiRelease \
+            -x :vending-app:lintVitalAnalyzeHuaweiRelease \
+            -x :vending-app:lintVitalReportHuaweiRelease
+
+      - name: "Locate and optionally re-sign APKs"
+        id: apks
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_ENTRY_ALIAS: ${{ secrets.KEYSTORE_ENTRY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEYSTORE_ENTRY_PASSWORD: ${{ secrets.KEYSTORE_ENTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          GMS_APK=$(find play-services-core/build/outputs/apk/huawei/release -maxdepth 1 -name 'com.google.android.gms-*-hw.apk' | head -n 1)
+          VEND_APK=$(find vending-app/build/outputs/apk/huawei/release -maxdepth 1 -name 'com.android.vending-*-hw.apk' | head -n 1)
+          if [ -z "$GMS_APK" ] || [ -z "$VEND_APK" ]; then
+            echo "::error::Could not locate built APKs (GMS='$GMS_APK', VEND='$VEND_APK')"
+            exit 1
+          fi
+
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            echo "Re-signing APKs with repository release keystore..."
+            echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+            for APK in "$GMS_APK" "$VEND_APK"; do
+              "$APKSIGNER" sign \
+                --ks "$RUNNER_TEMP/release.keystore" \
+                --ks-key-alias "$KEYSTORE_ENTRY_ALIAS" \
+                --ks-pass "env:KEYSTORE_PASSWORD" \
+                --key-pass "env:KEYSTORE_ENTRY_PASSWORD" \
+                "$APK"
+            done
+            rm -f "$RUNNER_TEMP/release.keystore"
+            SIGNING_NOTE="Signed with repository release keystore."
+          else
+            SIGNING_NOTE="Signed with CI debug keystore (add KEYSTORE_B64 / KEYSTORE_ENTRY_ALIAS / KEYSTORE_PASSWORD / KEYSTORE_ENTRY_PASSWORD secrets for a persistent OTA signing key)."
+          fi
+
+          echo "gms_apk=$GMS_APK" >> "$GITHUB_OUTPUT"
+          echo "vend_apk=$VEND_APK" >> "$GITHUB_OUTPUT"
+          echo "signing_note=$SIGNING_NOTE" >> "$GITHUB_OUTPUT"
+
+      - name: "Verify APKs"
+        env:
+          GMS_APK: ${{ steps.apks.outputs.gms_apk }}
+          VEND_APK: ${{ steps.apks.outputs.vend_apk }}
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          echo "=== GMS badging ==="
+          "$BT/aapt2" dump badging "$GMS_APK" | head -n 5
+          echo "=== Vending badging ==="
+          "$BT/aapt2" dump badging "$VEND_APK" | head -n 5
+          echo "=== GMS apksigner ==="
+          "$BT/apksigner" verify --print-certs "$GMS_APK" 2>&1 | grep -v "^WARNING:"
+          echo "=== Vending apksigner ==="
+          "$BT/apksigner" verify --print-certs "$VEND_APK" 2>&1 | grep -v "^WARNING:"
+
+      - name: "Publish GitHub Release and sync microg-release.json"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GMS_APK: ${{ steps.apks.outputs.gms_apk }}
+          VEND_APK: ${{ steps.apks.outputs.vend_apk }}
+          SIGNING_NOTE: ${{ steps.apks.outputs.signing_note }}
+        run: |
+          set -euo pipefail
+          OUR_VER=$(sed -nE 's/^def ourGmsVersionName = "([^"]+)"$/\1/p' build.gradle)
+          OUR_CODE=$(sed -nE 's/^def ourGmsVersionCode = ([0-9]+)$/\1/p' build.gradle)
+          BASE_VER="${OUR_VER%%-matepad.*}"
+          TAG="${INPUT_TAG:-v${OUR_VER}}"
+
+          GMS_NAME=$(basename "$GMS_APK")
+          VEND_NAME=$(basename "$VEND_APK")
+          GMS_BYTES=$(stat -c %s "$GMS_APK")
+          VEND_BYTES=$(stat -c %s "$VEND_APK")
+          GMS_MB=$(awk "BEGIN { printf \"%.2f\", ${GMS_BYTES} / 1048576 }")
+          VEND_MB=$(awk "BEGIN { printf \"%.2f\", ${VEND_BYTES} / 1048576 }")
+
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          cat > "$NOTES" <<EOF
+          Updated fork to **MorpheApp/morphe-microg ${BASE_VER}** (formerly \`MorpheApp/MicroG-RE\`) while keeping all **Huawei MatePad T10s (2 GB RAM, \`arm64-v8a\`)** optimizations and automatic update checks for this repository.
+
+          ### Build & Upstream Base
+          - Upstream base: \`MorpheApp/morphe-microg\` **${BASE_VER}** (GMS \`versionCode ${OUR_CODE}\`, \`${OUR_VER}-hw\`)
+          - Standard GMS package (\`com.google.android.gms\`), \`targetSdkVersion = 29\` (EMUI 10.1 / Android 10)
+          - Includes upstream PoTokens API/local support, checkin foreground fix, auth/account consent & proxy crash fixes, phenotype timeout fixes, settings resilience, location permission freeze fix, Mapbox renderer fixes, frosted UI/settings improvements, and Crowdin translations.
+
+          ### Preserved MatePad T10s / Huawei Optimizations
+          - MicroG Companion (\`com.android.vending\`, \`0.3.10.40226-hw\`) with \`SPOOFED_PACKAGE_SIGNATURE\` meta-data, \`PackageUtils\` signature fix, and Pairip / Play Licensing fix.
+          - Huawei \`SignatureService\` merged into \`:persistent\` process.
+          - Unused GMS modules disabled by default (\`cast\`, \`fitness\`, \`nearby\`, \`panorama\`, \`pay\`, \`tapandpay\`, \`threadnetwork\`, \`wearable\`, \`maps_hms\`).
+          - R8 minification & resource shrinking enabled with \`arm64-v8a\` ABI split (includes \`libpot.so\`).
+          - Default Pixel XL (\`marlin_29\`) profile, privacy defaults enabled (\`TRUST_GOOGLE\`, \`VISIBLE\`, \`INCLUDE_ANDROID_ID\`, \`STRIP_DEVICE_NAME\`), and cell location learning disabled by default.
+
+          ### Automatic Update Checks
+          - **In-app updater (\`AppUpdater\`):** Daily background checks pointing to \`opydigital/MicroG-RE-Matepad-T10\`'s \`microg-release.json\` (with GitHub Releases API fallback), \`-matepad.<N>\` / \`-hw\` version comparison, and GMS-only \`-hw\` asset selection.
+          - **GitHub Actions workflows:** \`update-release-json.yml\`, \`check-upstream-updates.yml\`, and \`release-matepad.yml\`.
+
+          ### Release Artifacts
+          - \`${GMS_NAME}\` — ${GMS_BYTES} bytes (${GMS_MB} MB, \`arm64-v8a\`, R8 minified)
+          - \`${VEND_NAME}\` — ${VEND_BYTES} bytes (${VEND_MB} MB, R8 minified)
+
+          > **Signing note:** ${SIGNING_NOTE}
+          EOF
+
+          cat "$NOTES"
+
+          gh release create "$TAG" "$GMS_APK" "$VEND_APK" \
+            --title "${TAG}: Update to Morphe MicroG ${BASE_VER} + Auto-Updater (MatePad T10s)" \
+            --notes-file "$NOTES" \
+            --latest
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          .github/scripts/publish-release-json.sh "$TAG" "$NOTES" "$GMS_APK"
