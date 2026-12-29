@@ -24,3 +24,14 @@ Summary of changes applied on top of `MorpheApp/MicroG-RE` for older Huawei devi
 - Verified build with `./gradlew :play-services-core:assembleHuaweiDebug :vending-app:assembleHuaweiDebug`:
   - `com.google.android.gms-255070317-hw.apk`
   - `com.android.vending-84022600-hw.apk` (`com.android.vending`)
+
+## 6. Update to Morphe MicroG 8.0.1 & Automatic Update Checks (`v8.0.1-matepad.1`)
+- Merged `MorpheApp/morphe-microg` **8.0.1** (`e4099319`) while preserving `basePackageName = "com.google"`, `androidTargetSdk = 29`, `ourVendingVersionCode = 84022600` (`0.3.10.40226`), `marlin_29` profile, privacy defaults, Companion signature spoofing, Pairip/Licensing fix, `:persistent` Huawei `SignatureService`, disabled optional modules, R8 minification, and disabled cell location learning.
+- Set `ourGmsVersionCode = 255070354` and `ourGmsVersionName = "8.0.1-matepad.1"`.
+- Re-enabled and adapted the in-app updater (`AppUpdater.kt`, `UpdateCheckScheduler.kt`, `MainSettingsActivity.java`) to check `opydigital/MicroG-RE-Matepad-T10`'s `microg-release.json` (with GitHub Releases API fallback), parse `-matepad.<N>` and `-hw`/`-user` version strings, and pick only GMS APKs matching the installed flavor/ABI.
+- Updated `.github/scripts/publish-release-json.sh` and added GitHub Actions workflows:
+  - `.github/workflows/update-release-json.yml`: automatically syncs `microg-release.json` on `main` when a release is published or edited.
+  - `.github/workflows/check-upstream-updates.yml`: checks `MorpheApp/morphe-microg` daily for newer stable releases and opens a GitHub Issue.
+- Build command: `./gradlew :play-services-core:assembleHuaweiRelease -Pabi=arm64-v8a :vending-app:assembleHuaweiRelease`
+  - `com.google.android.gms-255070354-hw.apk`
+  - `com.android.vending-84022600-hw.apk`

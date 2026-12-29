@@ -24,6 +24,7 @@ import org.microg.gms.common.Constants;
 import org.microg.gms.ui.settings.SettingsProvider;
 import org.microg.gms.ui.updater.AppUpdater;
 import org.microg.gms.ui.updater.UpdateCheckScheduler;
+import org.microg.tools.ui.FrostedDrawable;
 import org.microg.tools.ui.WindowInsetsHelper;
 
 import java.util.Objects;
@@ -96,6 +97,9 @@ public class MainSettingsActivity extends AppCompatActivity {
         WindowInsetsHelper.applySettingsInsets(findViewById(R.id.root_layout),
                 findViewById(R.id.nested_scroll_view), findViewById(R.id.preference_fab));
 
+        FrostedDrawable.applyAppBar(findViewById(R.id.app_bar), findViewById(R.id.nested_scroll_view));
+        FrostedDrawable.applyFab(findViewById(R.id.preference_fab), findViewById(R.id.nested_scroll_view));
+
         for (SettingsProvider settingsProvider : getAllSettingsProviders(this)) {
             settingsProvider.extendNavigation(getNavController());
         }
@@ -158,12 +162,28 @@ public class MainSettingsActivity extends AppCompatActivity {
 
         showDialogIfNeeded();
         LauncherEntries.sync(this);
+
+        UpdateCheckScheduler.schedule(this);
+        if (savedInstanceState != null) {
+            AppUpdater.checkOnLaunch(this);
+            return;
+        }
+        // The daily update notification needs POST_NOTIFICATIONS on Android 13+; a
+        // background receiver can never prompt, so ask while the settings screen is open.
+        // Only on a fresh start: not again when the activity is recreated (language change,
+        // rotation), where "Not now" was just answered.
+        LegacyMicroGDialog.showIfNeeded(this, () -> {
+            AppUpdater.checkOnLaunch(this);
+            AppUpdater.ensureUpdateNotificationPermission(this);
+        });
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        // Tapping the update notification can deliver the check extra to an already-running activity.
         setIntent(intent);
+        AppUpdater.checkOnLaunch(this);
     }
 
     @Override
