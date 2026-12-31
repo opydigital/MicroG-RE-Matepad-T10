@@ -2,7 +2,7 @@
 
 A fork of [MorpheApp/morphe-microg](https://github.com/MorpheApp/morphe-microg) (formerly `MorpheApp/MicroG-RE`) optimized for **Huawei devices with 2 GB of RAM** and partial or missing Google Mobile Services (GMS) support, compiled as **standard GMS (`com.google.android.gms`)** for native apps and notifications (with ReVanced/Morphe apps patched directly via ReVanced/Morphe).
 
-> **Base upstream:** `MorpheApp/morphe-microg` **8.0.1** (fork release `v8.0.1-matepad.1`)
+> **Base upstream:** `MorpheApp/morphe-microg` **8.0.2** (fork release `v8.0.2-matepad.1`)
 > **Current test device:** Huawei MatePad T10s (Latin America version, EMUI 10.1 / `arm64-v8a`)
 
 ---
@@ -31,7 +31,7 @@ A fork of [MorpheApp/morphe-microg](https://github.com/MorpheApp/morphe-microg) 
 
 ## Build Artifacts
 
-- `com.google.android.gms-255070354-hw.apk` — Main MicroG (`play-services-core`, `huawei` release, `arm64-v8a`, R8 minified)
+- `com.google.android.gms-255070366-hw.apk` — Main MicroG (`play-services-core`, `huawei` release, `arm64-v8a`, R8 minified)
 - `com.android.vending-84022600-hw.apk` — MicroG Companion (`vending-app`, `huawei` release)
 
 For detailed modification notes, see [CHANGELOG_CUSTOM.md](CHANGELOG_CUSTOM.md).

@@ -35,3 +35,8 @@ Summary of changes applied on top of `MorpheApp/MicroG-RE` for older Huawei devi
 - Build command: `./gradlew :play-services-core:assembleHuaweiRelease -Pabi=arm64-v8a :vending-app:assembleHuaweiRelease`
   - `com.google.android.gms-255070354-hw.apk`
   - `com.android.vending-84022600-hw.apk`
+
+## 7. Update to Morphe MicroG 8.0.2 (`v8.0.2-matepad.1`)
+- Merged `MorpheApp/morphe-microg` **8.0.2** (`f90d6975`) with `ourGmsVersionCode = 255070366` and `ourGmsVersionName = "8.0.2-matepad.1"`, preserving all MatePad T10s / Huawei customizations (`com.google.android.gms`, `targetSdkVersion = 29`, `ourVendingVersionCode = 84022600`, R8 minification, `arm64-v8a`, `:persistent` SignatureService, disabled optional modules, auto-updater).
+- Includes upstream 8.0.2 features and fixes: `MdiSyncService`, `GoogleAuthAangService`, `MobStoreFileService`, `InAppReachService`, variable fonts, Family Link auth fix, FIDO passkey QR crash fix, Phenotype fixes, and GCM reconnect/foreground improvements.
+- Fixed `back_merge.yml` to skip cleanly when no `dev` branch exists.
