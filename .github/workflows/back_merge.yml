@@ -29,6 +29,11 @@ jobs:
 
       - name: Back merge main to dev
         run: |
+          if ! git ls-remote --exit-code --heads origin dev > /dev/null; then
+            echo "::notice::No dev branch exists in this repository; skipping the back merge."
+            exit 0
+          fi
+
           git fetch origin dev
           
           # Attempt to fast-forward dev to main.
