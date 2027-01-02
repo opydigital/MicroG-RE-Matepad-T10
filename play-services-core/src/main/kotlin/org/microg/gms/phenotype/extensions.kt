@@ -8,6 +8,9 @@ package org.microg.gms.phenotype
 // RE changes start
 import android.accounts.AccountManager
 import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Binder
 import android.os.Parcel
@@ -29,12 +32,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import org.microg.gms.common.Constants
 import org.microg.gms.common.GooglePackagePermission
 import org.microg.gms.common.PackageSpoofUtils
 import org.microg.gms.common.PackageUtils
 
 internal const val PHENOTYPE_LOG_TAG = "PhenotypeService"
 internal const val PHENOTYPE_CONTENT_AUTHORITY = "com.google.android.gms.phenotype"
+// RE changes start
+// Authority of our own ConfigurationProvider, as declared in the manifest. Change notifications
+// must use it: notifying the Google authority fails when no app provides it.
+internal const val PHENOTYPE_PROVIDER_AUTHORITY = "${BuildConfig.BASE_PACKAGE_NAME}.android.gms.phenotype"
+// RE changes end
 internal const val PHENOTYPE_INTERNAL_PACKAGE_PREFIX = "__internal."
 internal const val PHENOTYPE_WILDCARD_USER = "*"
 internal const val PHENOTYPE_CURRENT_TOKEN_PREFIX = "CURRENT:"
@@ -79,8 +88,8 @@ internal fun Context.verifyPhenotypeCaller(callingPackage: String?) {
     if (Binder.getCallingUid() != Process.myUid()) {
         val uidPackages = packageManager.getPackagesForUid(Binder.getCallingUid()).orEmpty()
         // RE changes start
-        if (uidPackages.any { isModdedGooglePackage(it) }) return
-        if (callingPackage != null && isModdedGooglePackage(callingPackage)) return
+        if (uidPackages.any { isModdedGooglePackage(it, this) }) return
+        if (callingPackage != null && isModdedGooglePackage(callingPackage, this)) return
         if (callingPackage != null && uidPackages.any {
             resolveTargetGooglePackage(it, this) == resolveTargetGooglePackage(callingPackage, this)
         }) return
@@ -93,22 +102,36 @@ internal fun Context.assertPhenotypeFirstParty() {
     if (Binder.getCallingUid() != Process.myUid()) {
         val uidPackages = packageManager.getPackagesForUid(Binder.getCallingUid()).orEmpty()
         // RE changes start
-        if (uidPackages.any { isModdedGooglePackage(it) }) return
+        if (uidPackages.any { isModdedGooglePackage(it, this) }) return
         // RE changes end
         PackageUtils.assertGooglePackagePermission(this, GooglePackagePermission.APP_CERT)
     }
 }
 
 // RE changes start
-internal fun isModdedGooglePackage(packageName: String): Boolean {
-    return packageName.startsWith("app.morphe.") ||
+internal fun isModdedGooglePackage(packageName: String, context: Context? = null): Boolean {
+    if (packageName.startsWith("app.morphe.") ||
             packageName.startsWith("app.revanced.") ||
             packageName.startsWith("app.rvx.") ||
             packageName == "app.morphe.android.apps.photos" ||
             PackageUtils.KNOWN_GOOGLE_PACKAGES.containsKey(packageName)
+    ) return true
+    if (context != null) {
+        val pm = context.packageManager
+        val spoofed = PackageSpoofUtils.spoofPackageName(pm, packageName)
+        if (!spoofed.isNullOrEmpty() && spoofed != packageName &&
+            PackageSpoofUtils.spoofSignature(pm, packageName, null as String?) != null
+        ) return true
+    }
+    return false
 }
 
 internal fun resolveTargetGooglePackage(packageName: String, context: Context? = null): String {
+    val separator = packageName.indexOf('#')
+    if (separator >= 0) {
+        return packageName.substring(0, separator + 1) +
+                resolveTargetGooglePackage(packageName.substring(separator + 1), context)
+    }
     if (context != null) {
         val spoofed = PackageSpoofUtils.spoofPackageName(context.packageManager, packageName)
         if (!spoofed.isNullOrEmpty() && spoofed != packageName) {
@@ -146,6 +169,20 @@ internal fun resolveTargetGooglePackage(packageName: String, context: Context? =
     }
     return packageName
 }
+
+/**
+ * Installed clones of Google apps, by the package name of the original app.
+ */
+internal fun Context.installedGoogleClones(
+    packages: Collection<PackageInfo> = packageManager.getInstalledPackages(PackageManager.GET_META_DATA)
+): Map<String, List<String>> = packages.mapNotNull { info ->
+    // Resolving with a context loads the package again, so only do that for packages which spoof their name.
+    val spoofed = info.applicationInfo?.metaData?.keySet().orEmpty().any { it.endsWith(".SPOOFED_PACKAGE_NAME") }
+    val original = resolveTargetGooglePackage(info.packageName, if (spoofed) this else null)
+    // MicroG itself resolves to the Google services, but is not a clone of them.
+    if (original == info.packageName || original == Constants.GOOGLE_GMS_PACKAGE_NAME) null
+    else original to info.packageName
+}.groupBy({ it.first }, { it.second })
 // RE changes end
 
 internal fun Context.assertPhenotypeNamespaceAccess(
@@ -157,8 +194,8 @@ internal fun Context.assertPhenotypeNamespaceAccess(
     if (Binder.getCallingUid() == Process.myUid()) return
     val uidPackages = packageManager.getPackagesForUid(Binder.getCallingUid()).orEmpty()
     // RE changes start
-    if (uidPackages.any { isModdedGooglePackage(it) }) return
-    if (callingPackage != null && isModdedGooglePackage(callingPackage)) return
+    if (uidPackages.any { isModdedGooglePackage(it, this) }) return
+    if (callingPackage != null && isModdedGooglePackage(callingPackage, this)) return
     if (packageName.isNullOrEmpty()) return
     val targetCaller = resolveTargetGooglePackage(callingPackage.orEmpty(), this)
     val targetPkg = resolveTargetGooglePackage(packageName, this)
@@ -303,10 +340,17 @@ internal fun Context.getPhenotypeStorageInfo(
     if (callingPackage.isNullOrEmpty()) {
         throw PhenotypeException(PhenotypeStatusCode.INVALID_ARGUMENT, "No calling package")
     }
-    if (callingPackage == "com.android.vending") {
+    if (resolveTargetGooglePackage(callingPackage, this) == "com.android.vending") {
         throw PhenotypeException(
             PhenotypeStatusCode.STORAGE_INFO_UNSUPPORTED,
             "Storage info not created for Play Store."
+        )
+    }
+    // SELinux keeps other apps from reading the files of a regular app, so clients have to use the service instead.
+    if ((applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM) == 0) {
+        throw PhenotypeException(
+            PhenotypeStatusCode.STORAGE_INFO_UNSUPPORTED,
+            "Shared storage requires system app privileges."
         )
     }
     try {
@@ -361,9 +405,9 @@ internal fun <T> LifecycleOwner.runPhenotypeOperation(
 internal fun Context.notifyPhenotypeChange(packageName: String?) {
     try {
         val uri = if (packageName == null) {
-            Uri.parse("content://$PHENOTYPE_CONTENT_AUTHORITY")
+            Uri.parse("content://$PHENOTYPE_PROVIDER_AUTHORITY")
         } else {
-            Uri.parse("content://$PHENOTYPE_CONTENT_AUTHORITY/${Uri.encode(packageName)}")
+            Uri.parse("content://$PHENOTYPE_PROVIDER_AUTHORITY/${Uri.encode(packageName)}")
         }
         contentResolver.notifyChange(uri, null)
     } catch (e: Exception) {

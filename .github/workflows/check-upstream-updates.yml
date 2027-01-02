@@ -1,0 +1,110 @@
+name: "Check upstream Morphe MicroG updates"
+
+on:
+  schedule:
+    - cron: '0 12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: "Checkout main"
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: "Compare fork version against MorpheApp/morphe-microg"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          CURRENT_RAW=$(grep -E '^\s*def\s+ourGmsVersionName\s*=' build.gradle | sed -E 's/.*["'\'']([^"'\'']+)["'\''].*/\1/')
+          CURRENT_BASE=$(echo "$CURRENT_RAW" | sed -E 's/^v//; s/-matepad\.[0-9]+$//')
+          echo "Current fork version: ${CURRENT_RAW} (base: ${CURRENT_BASE})"
+
+          UPSTREAM_JSON=$(gh api repos/MorpheApp/morphe-microg/releases/latest)
+          UPSTREAM_TAG=$(jq -r '.tag_name' <<< "$UPSTREAM_JSON")
+          UPSTREAM_VER="${UPSTREAM_TAG#v}"
+          UPSTREAM_URL=$(jq -r '.html_url' <<< "$UPSTREAM_JSON")
+          UPSTREAM_BODY=$(jq -r '.body // ""' <<< "$UPSTREAM_JSON")
+          echo "Latest upstream version: ${UPSTREAM_VER} (${UPSTREAM_URL})"
+
+          IS_NEWER=$(python3 - "$CURRENT_BASE" "$UPSTREAM_VER" <<'PY'
+          import re, sys
+
+          def parse_ver(v):
+              v = v.strip().lstrip("vV").split("+", 1)[0]
+              parts = v.split("-", 1)
+              core = [int(x) for x in parts[0].split(".") if x.isdigit()]
+              pre = parts[1].split(".") if len(parts) > 1 else []
+              return core, pre
+
+          def cmp_ver(a, b):
+              ca, pa = parse_ver(a)
+              cb, pb = parse_ver(b)
+              for i in range(max(len(ca), len(cb))):
+                  x = ca[i] if i < len(ca) else 0
+                  y = cb[i] if i < len(cb) else 0
+                  if x != y:
+                      return 1 if x > y else -1
+              if not pa and pb:
+                  return 1
+              if pa and not pb:
+                  return -1
+              for i in range(max(len(pa), len(pb))):
+                  if i >= len(pa):
+                      return -1
+                  if i >= len(pb):
+                      return 1
+                  x, y = pa[i], pb[i]
+                  xn = x.isdigit()
+                  yn = y.isdigit()
+                  if xn and yn:
+                      if int(x) != int(y):
+                          return 1 if int(x) > int(y) else -1
+                  elif xn:
+                      return -1
+                  elif yn:
+                      return 1
+                  elif x != y:
+                      return 1 if x > y else -1
+              return 0
+
+          print("true" if cmp_ver(sys.argv[2], sys.argv[1]) > 0 else "false")
+          PY
+          )
+
+          echo "Is upstream newer? ${IS_NEWER}"
+          if [ "$IS_NEWER" != "true" ]; then
+            exit 0
+          fi
+
+          TITLE="Upstream update available: MorpheApp/morphe-microg ${UPSTREAM_VER}"
+          EXISTING=$(gh issue list -R "$REPO" --state all --search "\"${TITLE}\" in:title" --json title --jq ".[] | select(.title == \"${TITLE}\") | .title" | head -n 1 || true)
+          if [ -n "$EXISTING" ]; then
+            echo "Issue already exists for ${UPSTREAM_VER}, skipping."
+            exit 0
+          fi
+
+          BODY_FILE="$RUNNER_TEMP/upstream-issue.md"
+          cat > "$BODY_FILE" <<EOF
+          A new stable release of **MorpheApp/morphe-microg** is available!
+
+          - **Current fork base:** \`${CURRENT_BASE}\` (\`${CURRENT_RAW}\`)
+          - **Latest upstream release:** [\`${UPSTREAM_VER}\`](${UPSTREAM_URL})
+
+          ### Upstream release notes
+          ${UPSTREAM_BODY}
+
+          ---
+          *Opened automatically by \`check-upstream-updates.yml\`.*
+          EOF
+
+          gh issue create -R "$REPO" --title "$TITLE" --body-file "$BODY_FILE"

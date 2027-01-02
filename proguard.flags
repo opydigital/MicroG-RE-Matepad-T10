@@ -57,10 +57,17 @@
 # Keep library info
 -keep class **.BuildConfig { *; }
 
-# Keep protobuf class builders
+# Keep protobuf class builders and Wire gRPC services/clients (instantiated reflectively by GrpcClient.create)
 -keep public class com.squareup.wire.Message
 -keep public class * extends com.squareup.wire.Message
 -keep public class * extends com.squareup.wire.Message$Builder { public <init>(...); }
+-keep interface com.squareup.wire.Service
+-keep interface * extends com.squareup.wire.Service { *; }
+-keep class * implements com.squareup.wire.Service {
+    public <init>(com.squareup.wire.GrpcClient);
+    *;
+}
+-keep enum * implements com.squareup.wire.WireEnum { *; }
 
 # Proguard configuration for Jackson 1.x
 -keepclassmembers class * {

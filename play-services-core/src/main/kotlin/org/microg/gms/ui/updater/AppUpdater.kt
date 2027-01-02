@@ -1,7 +1,7 @@
 /*
  * Copyright (C) 2026 Morphe.
- * https://github.com/MorpheApp/MicroG-RE/pull/230
- * https://github.com/MorpheApp/MicroG-RE/pull/373
+ * https://github.com/MorpheApp/morphe-microg/pull/230
+ * https://github.com/MorpheApp/morphe-microg/pull/373
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -53,7 +53,6 @@ import com.google.android.gms.BuildConfig
 import com.google.android.gms.R
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -63,6 +62,7 @@ import org.microg.gms.settings.SettingsContract
 import org.microg.gms.settings.SettingsContract.App
 import org.microg.gms.settings.SettingsContract.Updater
 import org.microg.gms.ui.MainSettingsActivity
+import org.microg.gms.ui.buildAlertDialog
 import org.microg.gms.ui.updater.AppUpdater.UPDATE_COOLDOWN_MS
 import java.io.File
 import java.io.FileOutputStream
@@ -71,7 +71,7 @@ import java.net.URL
 import java.util.zip.ZipFile
 
 /**
- * In-app updater for MicroG RE.
+ * In-app updater for Morphe MicroG.
  *
  * Checks GitHub for the latest release, prompts the user on launch (or via a notification
  * when running in the background), and can download and install the new APK through the
@@ -87,25 +87,31 @@ object AppUpdater {
      * pre-releases on dev. A raw file is used instead of the GitHub API, which has a low rate
      * limit for requests without a login.
      */
-    private const val RELEASE_JSON_URL = "https://raw.githubusercontent.com/MorpheApp/MicroG-RE/%s/app-release.json"
+    private const val RELEASE_JSON_URL = "https://raw.githubusercontent.com/opydigital/MicroG-RE-Matepad-T10/%s/microg-release.json"
+    private const val GITHUB_RELEASES_API_URL = "https://api.github.com/repos/opydigital/MicroG-RE-Matepad-T10/releases?per_page=10"
     private const val STABLE_BRANCH = "main"
     private const val PRERELEASE_BRANCH = "dev"
 
     private var pendingAction: ((Activity) -> Unit)? = null
+    /** The activity in the foreground, or null if there is none. Tracked from the first download on. */
+    @SuppressLint("StaticFieldLeak")
+    private var resumedActivity: Activity? = null
     private var isLifecycleRegistered = false
     private var isAbiWarningShowing = false
     private var isUpdateDialogShowing = false
     private var isDownloadInProgress = false
 
-    private const val NOTIFICATION_CHANNEL = "updates"
+    internal const val NOTIFICATION_CHANNEL = "updates"
     private const val NOTIFICATION_ID = 0x5555
     private const val REQUEST_NOTIFICATION_PERMISSION = 0x5556
     private const val MAX_NOTES_LENGTH = 8000
     private const val DOWNLOAD_DIR = "updater"
-    private const val DOWNLOAD_FILE = "microg-re-update.apk"
-    private const val USER_AGENT = "MicroG-RE-Updater"
-    private const val WEBSITE_DOWNLOAD_URL = "https://morphe.software/microg"
+    private const val DOWNLOAD_FILE = "microg-update.apk"
+    private const val USER_AGENT = "MicroG-RE-Matepad-T10-Updater"
+    private const val WEBSITE_DOWNLOAD_URL = "https://github.com/opydigital/MicroG-RE-Matepad-T10/releases/latest"
     private const val TIMEOUT_MS = 15000
+    private const val ABI_ARM64 = "arm64-v8a"
+    private const val ABI_ARMV7 = "armeabi-v7a"
     private const val TAG = "AppUpdater"
 
     /** Automatic checks run at most once every [UPDATE_COOLDOWN_MS]; manual checks always run. */
@@ -165,7 +171,7 @@ object AppUpdater {
         val dialog = DownloadProgressDialog(
             activity,
             R.string.update_downloading_title,
-            "MicroG RE v${update.version}",
+            "MicroG MatePad T10s v${update.version}",
             update.assetSize
         ) {
             isCancelled = true
@@ -188,11 +194,10 @@ object AppUpdater {
                 if (isCancelled) return@runOnUiThread
                 if (file == null) {
                     Log.e(TAG, "Update download failed: $url")
-                    showErrorDialog(activity, activity.getString(R.string.update_download_failed))
                 } else {
                     Log.i(TAG, "Update downloaded: ${file.length()} bytes -> ${file.absolutePath}")
-                    launchInstaller(activity, file)
                 }
+                finishDownload(file)
             }
         }.start()
     }
@@ -200,79 +205,7 @@ object AppUpdater {
     /** Downloads the 'noicon' build variant and prompts the user to update the app. */
     @JvmStatic
     fun downloadAndInstallNoIconVariant(activity: Activity) {
-        if (!ensureInstallPermission(activity) { downloadAndInstallNoIconVariant(it) }) return
-        // No notification prompt here: settings already asks on launch, and a dialog opened
-        // now would collide with the download sheet.
-
-        isDownloadInProgress = true
-        var isCancelled = false
-        var activeConnection: HttpURLConnection? = null
-
-        val dialog = DownloadProgressDialog(activity, R.string.hide_launcher_icon_updating_title, null, 0L) {
-            isCancelled = true
-            isDownloadInProgress = false
-            disconnectInBackground(activeConnection)
-        }
-        dialog.show()
-
-        Thread {
-            val candidateUrls = mutableListOf<String>()
-
-            // 1. Release assets from the latest release file
-            val update = fetchLatestUpdate(
-                noiconVariant = true,
-                includePrerelease = includePrerelease(activity),
-                strictVariantMatch = true
-            )
-            if (isCancelled) {
-                isDownloadInProgress = false
-                return@Thread
-            }
-
-            if (update?.assetUrl?.isNotEmpty() == true && update.assetName.lowercase().contains("noicon")) {
-                candidateUrls.add(update.assetUrl)
-            }
-
-            // 2. Direct GitHub release asset URL fallback
-            val cleanVersion = BuildConfig.VERSION_NAME.trim().removePrefix("v").removePrefix("V")
-            val tag = "v$cleanVersion"
-            val isArm64 = Build.SUPPORTED_ABIS.any { it == "arm64-v8a" }
-            val assetFileName = if (isArm64) "microg-$cleanVersion-noicon-arm64-v8a.apk" else "microg-$cleanVersion-noicon.apk"
-
-            val directUrlTag = "https://github.com/MorpheApp/MicroG-RE/releases/download/$tag/$assetFileName"
-            val directUrlLatest = "https://github.com/MorpheApp/MicroG-RE/releases/latest/download/$assetFileName"
-
-            if (!candidateUrls.contains(directUrlTag)) candidateUrls.add(directUrlTag)
-            if (!candidateUrls.contains(directUrlLatest)) candidateUrls.add(directUrlLatest)
-
-            val targetFile = File(activity.cacheDir, "$DOWNLOAD_DIR/microg-re-noicon-update.apk")
-            var downloadedFile: File? = null
-
-            for (url in candidateUrls) {
-                if (isCancelled) break
-                Log.i(TAG, "Attempting to download no-icon variant from: $url")
-                val file = downloadUrlCancellable(
-                    url, targetFile, { isCancelled }, { conn -> activeConnection = conn }, dialog::onProgress
-                )
-                if (file != null && file.length() > 0L) {
-                    downloadedFile = file
-                    break
-                }
-            }
-
-            runOnUiThread {
-                dialog.dismiss()
-                isDownloadInProgress = false
-                if (isCancelled) return@runOnUiThread
-                if (downloadedFile == null) {
-                    Log.e(TAG, "No-icon variant download failed for all candidate URLs")
-                    showErrorDialog(activity, activity.getString(R.string.update_download_failed))
-                } else {
-                    Log.i(TAG, "No-icon variant downloaded: ${downloadedFile.length()} bytes -> ${downloadedFile.absolutePath}")
-                    launchInstaller(activity, downloadedFile)
-                }
-            }
-        }.start()
+        downloadAndInstallVariant(activity, R.string.hide_launcher_icon_updating_title, noiconVariant = true, abi = deviceAbi())
     }
 
     /** Posts a notification that an update is available (used by the background worker). */
@@ -539,7 +472,7 @@ object AppUpdater {
     private fun showUpToDateDialog(activity: Activity, update: UpdateInfo) {
         if (isUpdateDialogShowing || isDownloadInProgress || isAbiWarningShowing) return
         isUpdateDialogShowing = true
-        val builder = MaterialAlertDialogBuilder(activity)
+        val builder = activity.buildAlertDialog()
             .setTitle(R.string.update_up_to_date_title)
             .setMessage(activity.getString(R.string.update_up_to_date_message, update.version))
             .setPositiveButton(android.R.string.ok, null)
@@ -599,7 +532,7 @@ object AppUpdater {
      * download and install the update by hand when the in-app update cannot be used.
      */
     private fun showErrorDialog(context: Context, message: String) {
-        MaterialAlertDialogBuilder(context)
+        context.buildAlertDialog()
             .setTitle(R.string.update_failed_title)
             .setMessage(message)
             .setPositiveButton(R.string.update_download_from_website) { _, _ ->
@@ -620,10 +553,10 @@ object AppUpdater {
     }
 
     private fun ensureInstallPermission(activity: Activity, action: (Activity) -> Unit): Boolean {
+        ensureLifecycleCallbacks(activity)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
             pendingAction = action
-            ensureLifecycleCallbacks(activity)
-            MaterialAlertDialogBuilder(activity)
+            activity.buildAlertDialog()
                 .setTitle(R.string.update_permission_required_title)
                 .setMessage(R.string.update_permission_required_message)
                 .setPositiveButton(R.string.update_open_settings) { _, _ ->
@@ -642,12 +575,15 @@ object AppUpdater {
         return true
     }
 
-    private fun ensureLifecycleCallbacks(context: Context) {
+    /** Must be called with the activity in the foreground. */
+    private fun ensureLifecycleCallbacks(foreground: Activity) {
         if (isLifecycleRegistered) return
-        val app = context.applicationContext as? Application ?: return
+        val app = foreground.applicationContext as? Application ?: return
+        resumedActivity = foreground
         app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             override fun onActivityResumed(activity: Activity) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity.packageManager.canRequestPackageInstalls()) {
+                resumedActivity = activity
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity.packageManager.canRequestPackageInstalls()) {
                     val action = pendingAction ?: return
                     pendingAction = null
                     action(activity)
@@ -655,12 +591,37 @@ object AppUpdater {
             }
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
             override fun onActivityStarted(activity: Activity) {}
-            override fun onActivityPaused(activity: Activity) {}
+            override fun onActivityPaused(activity: Activity) {
+                if (resumedActivity === activity) resumedActivity = null
+            }
             override fun onActivityStopped(activity: Activity) {}
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
             override fun onActivityDestroyed(activity: Activity) {}
         })
         isLifecycleRegistered = true
+    }
+
+    /**
+     * Opens the installer for the downloaded [file], or shows an error if the download failed and
+     * it is null. If the app was minimized during the download, this waits until the user returns
+     * to it, as Android 10+ silently blocks starting an activity from the background. The activity
+     * the download was started from may be destroyed by now, so the current one is used.
+     */
+    private fun finishDownload(file: File?) {
+        val action = { activity: Activity ->
+            if (file == null) {
+                showErrorDialog(activity, activity.getString(R.string.update_download_failed))
+            } else {
+                launchInstaller(activity, file)
+            }
+        }
+        val activity = resumedActivity
+        if (activity != null) {
+            action(activity)
+        } else {
+            Log.i(TAG, "App is in the background, continuing when the user returns")
+            pendingAction = action
+        }
     }
 
     private fun launchInstaller(context: Context, file: File) {
@@ -824,10 +785,11 @@ object AppUpdater {
     fun fetchLatestUpdate(
         noiconVariant: Boolean,
         includePrerelease: Boolean,
+        abi: String? = deviceAbi(),
         strictVariantMatch: Boolean = false
     ): UpdateInfo? {
         return fetchReleases(includePrerelease).mapNotNull {
-            parseReleaseObject(it, noiconVariant, strictVariantMatch)
+            parseReleaseObject(it, noiconVariant, abi, strictVariantMatch)
         }.maxWithOrNull { a, b -> compareVersions(a.version, b.version) }
     }
 
@@ -837,7 +799,7 @@ object AppUpdater {
      */
     private fun fetchReleases(includePrerelease: Boolean): List<JsonObject> {
         val branches = if (includePrerelease) listOf(STABLE_BRANCH, PRERELEASE_BRANCH) else listOf(STABLE_BRANCH)
-        return branches.mapNotNull { branch ->
+        val fromJson = branches.mapNotNull { branch ->
             val text = httpGet(RELEASE_JSON_URL.format(branch)) ?: return@mapNotNull null
             try {
                 Gson().fromJson(text, JsonObject::class.java)
@@ -847,27 +809,48 @@ object AppUpdater {
             }
         }.filter { release ->
             // Merging dev into main briefly brings a pre-release to main.
-            val version = release.get("version")?.asString ?: return@filter false
-            includePrerelease || semverParts(version).second.isEmpty()
+            val version = release.get("version")?.takeIf { !it.isJsonNull }?.asString ?: return@filter false
+            includePrerelease || !isPrereleaseVersion(version)
+        }
+        if (fromJson.isNotEmpty()) return fromJson
+
+        // Fallback to the GitHub Releases API if microg-release.json is missing or unreachable.
+        val apiText = httpGet(GITHUB_RELEASES_API_URL) ?: return emptyList()
+        return try {
+            val array = Gson().fromJson(apiText, JsonArray::class.java) ?: return emptyList()
+            array.mapNotNull { it?.takeIf { el -> el.isJsonObject }?.asJsonObject }.filter { release ->
+                if (release.get("draft")?.takeIf { !it.isJsonNull }?.asBoolean == true) return@filter false
+                val tag = release.get("tag_name")?.takeIf { !it.isJsonNull }?.asString ?: return@filter false
+                val isPre = (release.get("prerelease")?.takeIf { !it.isJsonNull }?.asBoolean == true) || isPrereleaseVersion(tag)
+                includePrerelease || !isPre
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not parse GitHub Releases API response", e)
+            emptyList()
         }
     }
 
     private fun parseReleaseObject(
         root: JsonObject,
         noiconVariant: Boolean,
-        strictVariantMatch: Boolean = false
+        abi: String?,
+        strictVariantMatch: Boolean
     ): UpdateInfo? {
         return try {
-            val releaseVersion = root.get("version")?.asString ?: return null
+            val releaseVersion = root.get("version")?.takeIf { !it.isJsonNull }?.asString
+                ?: root.get("tag_name")?.takeIf { !it.isJsonNull }?.asString
+                ?: return null
             val assets = root.getAsJsonArray("assets") ?: return null
-            val asset = pickAsset(assets, noiconVariant, strictVariantMatch) ?: return null
+            val asset = pickAsset(assets, noiconVariant, abi, strictVariantMatch) ?: return null
             UpdateInfo().apply {
                 version = normalizeVersion(releaseVersion)
-                releaseNotes = root.get("description")?.asString
-                assetName = asset.get("name")?.asString ?: ""
-                assetUrl = asset.get("download_url")?.asString ?: ""
-                assetSize = asset.get("size")?.asLong ?: 0
-                prerelease = semverParts(releaseVersion).second.isNotEmpty()
+                releaseNotes = (root.get("description") ?: root.get("body"))?.takeIf { !it.isJsonNull }?.asString
+                assetName = asset.get("name")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                assetUrl = asset.get("download_url")?.takeIf { !it.isJsonNull }?.asString
+                    ?: asset.get("browser_download_url")?.takeIf { !it.isJsonNull }?.asString
+                    ?: ""
+                assetSize = asset.get("size")?.takeIf { !it.isJsonNull }?.asLong ?: 0
+                prerelease = (root.get("prerelease")?.takeIf { !it.isJsonNull }?.asBoolean == true) || isPrereleaseVersion(releaseVersion)
             }
         } catch (e: Exception) {
             Log.w(TAG, "Could not read the release", e)
@@ -875,33 +858,39 @@ object AppUpdater {
         }
     }
 
+    /** The ABI whose own build this device takes, or null for the universal one (x86). */
+    private fun deviceAbi(): String? =
+        // Only the first: x86 devices also list the ARM ABIs they can translate
+        Build.SUPPORTED_ABIS.firstOrNull()?.takeIf { it == ABI_ARM64 || it == ABI_ARMV7 }
+
     /**
      * Picks the APK matching the installed variant, so an update installs as an upgrade of
-     * the same build: same ABI (arm64-v8a on 64-bit devices, universal otherwise) and the
-     * same launcher-icon variant (normal vs -noicon).
+     * the same build: never picks vending APKs, prefers the installed flavor (-hw vs non-hw),
+     * the build for [abi], or else the universal one, never that of another ABI; and the same
+     * launcher-icon variant (normal vs -noicon), or without [strictVariantMatch] the other one
+     * if the release has no such build.
      */
     private fun pickAsset(
         assets: JsonArray,
         noiconVariant: Boolean,
-        strictVariantMatch: Boolean = false
+        abi: String?,
+        strictVariantMatch: Boolean
     ): JsonObject? {
-        val apks = assets.mapNotNull { it.asJsonObject }.filter { obj ->
-            obj.get("name")?.asString?.lowercase()?.endsWith(".apk") == true
+        fun nameOf(asset: JsonObject) = asset.get("name")?.takeIf { !it.isJsonNull }?.asString?.lowercase() ?: ""
+        fun abiOf(asset: JsonObject) = listOf(ABI_ARM64, ABI_ARMV7).firstOrNull { nameOf(asset).contains(it) }
+        val gmsApks = assets.mapNotNull { it?.takeIf { el -> el.isJsonObject }?.asJsonObject }
+            .filter { nameOf(it).endsWith(".apk") && !nameOf(it).contains("vending") }
+        val isHwBuild = BuildConfig.VERSION_NAME.endsWith("-hw", ignoreCase = true)
+        val flavorApks = if (isHwBuild) {
+            gmsApks.filter { nameOf(it).contains("-hw") }.ifEmpty { gmsApks }
+        } else {
+            gmsApks.filter { !nameOf(it).contains("-hw") }.ifEmpty { gmsApks }
         }
-        if (apks.isEmpty()) return null
-        val arm64Preferred = Build.SUPPORTED_ABIS.any { it == "arm64-v8a" }
-        fun nameOf(asset: JsonObject) = asset.get("name")?.asString?.lowercase() ?: ""
-        val sameAbi = apks.filter {
-            nameOf(it).contains("arm64-v8a") == arm64Preferred
+        fun find(noicon: Boolean): JsonObject? {
+            val sameVariant = flavorApks.filter { nameOf(it).contains("noicon") == noicon }
+            return sameVariant.firstOrNull { abiOf(it) == abi } ?: sameVariant.firstOrNull { abiOf(it) == null }
         }
-        val exact = sameAbi.firstOrNull { nameOf(it).contains("noicon") == noiconVariant }
-        if (strictVariantMatch) {
-            val anyAbiMatch = apks.firstOrNull { nameOf(it).contains("noicon") == noiconVariant }
-            return exact ?: anyAbiMatch
-        }
-        val variantFallback = sameAbi.firstOrNull { nameOf(it).contains("noicon") != noiconVariant }
-        val anyAbi = apks.firstOrNull { nameOf(it).contains("noicon") == noiconVariant }
-        return exact ?: variantFallback ?: anyAbi
+        return find(noiconVariant) ?: if (strictVariantMatch) null else find(!noiconVariant)
     }
 
     private fun httpGet(url: String): String? {
@@ -926,36 +915,53 @@ object AppUpdater {
     // Version comparison
     // -----------------------------------------------------------------------------------
 
+    private val FLAVOR_SUFFIX_REGEX = Regex("-(hw|user)$", RegexOption.IGNORE_CASE)
+    private val FORK_REVISION_REGEX = Regex("-matepad\\.(\\d+)$", RegexOption.IGNORE_CASE)
+
+    private data class ParsedVersion(
+        val core: List<Int>,
+        val prerelease: List<String>,
+        val forkRevision: Int
+    )
+
     private fun normalizeVersion(v: String): String = v.trim().removePrefix("v").removePrefix("V")
 
-    /** Parses a version into (core numbers, pre-release identifiers) per semver. */
-    private fun semverParts(v: String): Pair<List<Int>, List<String>> {
-        val main = normalizeVersion(v).substringBefore("+") // drop build metadata
-        val split = main.split("-", limit = 2)
+    /** Parses a version into (core numbers, pre-release identifiers, fork revision). */
+    private fun parseVersion(v: String): ParsedVersion {
+        var s = normalizeVersion(v).substringBefore("+") // drop build metadata
+        s = FLAVOR_SUFFIX_REGEX.replace(s, "")
+        val forkMatch = FORK_REVISION_REGEX.find(s)
+        val forkRevision = forkMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        if (forkMatch != null) {
+            s = s.substring(0, forkMatch.range.first)
+        }
+        val split = s.split("-", limit = 2)
         val core = split[0].split(".").mapNotNull { it.toIntOrNull() }
         val prerelease = if (split.size > 1) split[1].split(".") else emptyList()
-        return Pair(core, prerelease)
+        return ParsedVersion(core, prerelease, forkRevision)
     }
 
+    private fun isPrereleaseVersion(v: String): Boolean = parseVersion(v).prerelease.isNotEmpty()
+
     /**
-     * Compares two version strings semver-style ("v7.0.0" vs "7.0.0-dev.7" vs "7.0.1").
+     * Compares two version strings semver-style ("v8.0.1-matepad.2" vs "8.0.1-matepad.1-hw" vs "8.0.2-dev.1").
      * A pre-release of the same base version ranks below the release. Returns <0, 0 or >0.
      */
     @JvmStatic
     fun compareVersions(a: String, b: String): Int {
-        val (ca, pa) = semverParts(a)
-        val (cb, pb) = semverParts(b)
-        for (i in 0 until maxOf(ca.size, cb.size)) {
-            val x = ca.getOrElse(i) { 0 }
-            val y = cb.getOrElse(i) { 0 }
+        val pa = parseVersion(a)
+        val pb = parseVersion(b)
+        for (i in 0 until maxOf(pa.core.size, pb.core.size)) {
+            val x = pa.core.getOrElse(i) { 0 }
+            val y = pb.core.getOrElse(i) { 0 }
             if (x != y) return if (x > y) 1 else -1
         }
         // Same core: a release beats its own pre-releases.
-        if (pa.isEmpty() && pb.isNotEmpty()) return 1
-        if (pa.isNotEmpty() && pb.isEmpty()) return -1
-        for (i in 0 until maxOf(pa.size, pb.size)) {
-            val x = pa.getOrElse(i) { null } ?: return -1
-            val y = pb.getOrElse(i) { null } ?: return 1
+        if (pa.prerelease.isEmpty() && pb.prerelease.isNotEmpty()) return 1
+        if (pa.prerelease.isNotEmpty() && pb.prerelease.isEmpty()) return -1
+        for (i in 0 until maxOf(pa.prerelease.size, pb.prerelease.size)) {
+            val x = pa.prerelease.getOrElse(i) { null } ?: return -1
+            val y = pb.prerelease.getOrElse(i) { null } ?: return 1
             val xn = x.toIntOrNull()
             val yn = y.toIntOrNull()
             val c = when {
@@ -966,7 +972,7 @@ object AppUpdater {
             }
             if (c != 0) return c
         }
-        return 0
+        return pa.forkRevision.compareTo(pb.forkRevision)
     }
 
     // -----------------------------------------------------------------------------------
@@ -1129,7 +1135,7 @@ object AppUpdater {
         if (activity.isFinishing) return false
 
         isAbiWarningShowing = true
-        val dialog = MaterialAlertDialogBuilder(activity)
+        val dialog = activity.buildAlertDialog()
             .setTitle(R.string.abi_mismatch_title)
             .setMessage(R.string.abi_mismatch_message)
             .setCancelable(false)
@@ -1148,95 +1154,75 @@ object AppUpdater {
     /** Downloads the armeabi-v7a build and hands it to the system installer. */
     @JvmStatic
     fun downloadAndInstallArmv7Variant(activity: Activity) {
-        downloadAndInstallNamedVariant(
+        downloadAndInstallVariant(
             activity,
-            titleRes = R.string.abi_mismatch_downloading_title,
-            preferredNameContains = listOf("armeabi-v7a"),
-            preferNoicon = activity.resources.getBoolean(R.bool.hide_launcher_icon_available),
-            directFileNameBuilder = { version, noicon ->
-                if (noicon) "microg-$version-noicon-armeabi-v7a.apk"
-                else "microg-$version-armeabi-v7a.apk"
-            }
+            R.string.abi_mismatch_downloading_title,
+            noiconVariant = activity.resources.getBoolean(R.bool.hide_launcher_icon_available),
+            abi = ABI_ARMV7
         )
     }
 
-    private fun downloadAndInstallNamedVariant(
-        activity: Activity,
-        titleRes: Int,
-        preferredNameContains: List<String>,
-        preferNoicon: Boolean,
-        directFileNameBuilder: (version: String, noicon: Boolean) -> String
-    ) {
-        if (!ensureInstallPermission(activity) {
-            downloadAndInstallNamedVariant(
-                it, titleRes, preferredNameContains, preferNoicon, directFileNameBuilder
-            )
-        }) return
+    /** Replaces the installed build with another variant of the latest release, or else of its own version. */
+    private fun downloadAndInstallVariant(activity: Activity, titleRes: Int, noiconVariant: Boolean, abi: String?) {
+        if (!ensureInstallPermission(activity) { downloadAndInstallVariant(it, titleRes, noiconVariant, abi) }) return
         // No notification prompt here: settings already asks on launch, and a dialog opened
         // now would collide with the download sheet.
 
+        isDownloadInProgress = true
         var isCancelled = false
         var activeConnection: HttpURLConnection? = null
 
         val dialog = DownloadProgressDialog(activity, titleRes, null, 0L) {
             isCancelled = true
+            isDownloadInProgress = false
             disconnectInBackground(activeConnection)
         }
         dialog.show()
 
         Thread {
-            val candidateUrls = mutableListOf<String>()
+            // Android refuses to install a version older than the installed one, which the latest
+            // stable release is for a pre-release build.
+            val latest = fetchLatestUpdate(noiconVariant, includePrerelease(activity), abi, strictVariantMatch = true)
+                ?.takeIf { compareVersions(it.version, BuildConfig.VERSION_NAME) >= 0 }
+            val candidateUrls = listOfNotNull(
+                latest?.assetUrl?.takeIf { it.isNotEmpty() },
+                releaseAssetUrl(normalizeVersion(BuildConfig.VERSION_NAME), noiconVariant, abi)
+            ).distinct()
 
-            fetchReleases(includePrerelease(activity)).forEach { root ->
-                val assets = root.getAsJsonArray("assets") ?: return@forEach
-                val match = assets.mapNotNull { it.asJsonObject }.firstOrNull { obj ->
-                    val name = obj.get("name")?.asString?.lowercase() ?: return@firstOrNull false
-                    if (!name.endsWith(".apk")) return@firstOrNull false
-                    val hasNoicon = name.contains("noicon")
-                    if (hasNoicon != preferNoicon) return@firstOrNull false
-                    preferredNameContains.isEmpty() || preferredNameContains.any { name.contains(it) }
-                }
-                val url = match?.get("download_url")?.asString
-                if (!url.isNullOrEmpty() && !candidateUrls.contains(url)) {
-                    candidateUrls.add(url)
-                }
-            }
-
-            val cleanVersion = BuildConfig.VERSION_NAME.trim().removePrefix("v").removePrefix("V")
-                .substringBefore(" ").substringBefore("(")
-            val tag = "v$cleanVersion"
-            val fileName = directFileNameBuilder(cleanVersion, preferNoicon)
-            listOf(
-                "https://github.com/MorpheApp/MicroG-RE/releases/download/$tag/$fileName",
-                "https://github.com/MorpheApp/MicroG-RE/releases/latest/download/$fileName"
-            ).forEach { if (!candidateUrls.contains(it)) candidateUrls.add(it) }
-
-            val targetFile = File(activity.cacheDir, "$DOWNLOAD_DIR/microg-re-abi-update.apk")
+            val targetFile = File(activity.cacheDir, "$DOWNLOAD_DIR/microg-variant.apk")
             var downloadedFile: File? = null
             for (url in candidateUrls) {
                 if (isCancelled) break
-                Log.i(TAG, "Attempting ABI variant download from: $url")
-                val file = downloadUrlCancellable(
+                Log.i(TAG, "Attempting variant download from: $url")
+                downloadedFile = downloadUrlCancellable(
                     url, targetFile, { isCancelled }, { conn -> activeConnection = conn }, dialog::onProgress
                 )
-                if (file != null && file.length() > 0L) {
-                    downloadedFile = file
-                    break
-                }
+                if (downloadedFile != null) break
             }
 
             runOnUiThread {
                 dialog.dismiss()
                 if (isCancelled) return@runOnUiThread
+                isDownloadInProgress = false
                 if (downloadedFile == null) {
-                    Log.e(TAG, "ABI variant download failed for all candidate URLs")
-                    showErrorDialog(activity, activity.getString(R.string.update_download_failed))
+                    Log.e(TAG, "Variant download failed for all candidate URLs")
                 } else {
-                    Log.i(TAG, "ABI variant downloaded: ${downloadedFile.length()} bytes")
-                    launchInstaller(activity, downloadedFile)
+                    Log.i(TAG, "Variant downloaded: ${downloadedFile.length()} bytes -> ${downloadedFile.absolutePath}")
                 }
+                finishDownload(downloadedFile)
             }
         }.start()
+    }
+
+    /** Address of a release APK, named as in release.yml. */
+    private fun releaseAssetUrl(version: String, noiconVariant: Boolean, abi: String?): String {
+        val tag = if (version.startsWith("v", ignoreCase = true)) version else "v$version"
+        val variant = when {
+            abi != null -> (if (noiconVariant) "-noicon-" else "-icon-") + abi
+            noiconVariant -> "-noicon"
+            else -> ""
+        }
+        return "https://github.com/opydigital/MicroG-RE-Matepad-T10/releases/download/$tag/microg-$version$variant.apk"
     }
 
     /**
@@ -1268,7 +1254,7 @@ object AppUpdater {
                 )
             }
             // Denied once: explain why it is needed, then ask again.
-            canAskAgain -> MaterialAlertDialogBuilder(activity)
+            canAskAgain -> activity.buildAlertDialog()
                 .setTitle(R.string.update_notification_permission_title)
                 .setMessage(R.string.update_notification_permission_message)
                 .setPositiveButton(R.string.update_notification_permission_allow) { _, _ ->
@@ -1283,7 +1269,7 @@ object AppUpdater {
                 .show()
             // Permanently denied ("don't ask again"): the system prompt is gone, so the
             // only remaining path is the per-app notification settings screen.
-            else -> MaterialAlertDialogBuilder(activity)
+            else -> activity.buildAlertDialog()
                 .setTitle(R.string.update_notification_permission_title)
                 .setMessage(R.string.update_notification_permission_message)
                 .setPositiveButton(R.string.update_notification_permission_open_settings) { _, _ ->
@@ -1308,7 +1294,7 @@ object AppUpdater {
         writeUpdater(context) { put(Updater.NOTIFICATION_PROMPT_DISMISSED, true) }
     }
 
-    private fun ensureNotificationChannel(context: Context) {
+    internal fun ensureNotificationChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= 26) {
             val manager = context.getSystemService(NotificationManager::class.java)
             val channel = NotificationChannel(
